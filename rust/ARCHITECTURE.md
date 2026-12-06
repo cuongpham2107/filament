@@ -10,6 +10,7 @@
 2. [Giải phẫu chi tiết 11 khối module](#2-giải-phẫu-chi-tiết-11-khối-module)
 3. [4 Luồng chạy thực tế (Boot → Render → Reactive RPC → Submit)](#3-4-luồng-chạy-thực-tế)
 4. [8 Mẫu thiết kế bỏ túi khi tự viết thư viện Rust](#4-8-mẫu-thiết-kế-bỏ-túi-khi-tự-viết-thư-viện-rust)
+5. [Từ điển "Giải mã" các cú pháp Rust đặc thù cho người mới](#5-từ-điển-giải-mã-các-cú-pháp-rust-đặc-thù-cho-người-mới)
 
 ---
 
@@ -184,8 +185,8 @@ impl From<Section> for Component { ... }
 #### 6. [`form.rs`](./filament/src/forms/form.rs) — `struct Form` (`pub struct + Type Erasure`)
 
 ```rust
-type FillFn = Arc<dyn Fn(Context) -> BoxFuture<Value> + Send + Sync>;
-type SubmitFn = Arc<dyn Fn(Context, Map<String, Value>) -> BoxFuture<()> + Send + Sync>;
+type FillFn = Arc<dyn Fn(Context) -> CallbackFuture<Value> + Send + Sync>;
+type SubmitFn = Arc<dyn Fn(Context, Map<String, Value>) -> CallbackFuture<()> + Send + Sync>;
 
 pub fn submit<T, F, Fut>(mut self, submit: F) -> Self
 where
@@ -423,7 +424,7 @@ field_builders!(Select);
 
 ### 5. Type Erasure cho Generic Callback (`Ownership & Async` · [`form.rs`](./filament/src/forms/form.rs), [`schema.rs`](./filament/src/schema.rs))
 ```rust
-type SubmitFn = Arc<dyn Fn(Context, Map<String, Value>) -> BoxFuture<()> + Send + Sync>;
+type SubmitFn = Arc<dyn Fn(Context, Map<String, Value>) -> CallbackFuture<()> + Send + Sync>;
 ```
 - **Khi nào áp dụng:** Dùng khi hàm builder cần nhận kiểu `T` bất kỳ từ người dùng (`.submit(|_, s: Settings| ...)`) nhưng struct chứa nó phải đồng nhất kiểu để lưu vào `Vec`.
 
@@ -450,3 +451,180 @@ unsafe_code = "forbid"
 pedantic = { level = "warn", priority = -1 }
 ```
 - **Khi nào áp dụng:** Bật ngay từ ngày đầu tạo crate để compiler tự động nhắc viết docs, `Debug`, `#[must_use]` và giữ code đồng đều.
+
+---
+
+## 5. Từ điển "Giải mã" các cú pháp Rust đặc thù cho người mới
+
+Nếu mới chuyển từ **Filament PHP** sang đọc code `filament-rust`, những dòng đầy ký hiệu `<...>`, `Arc`, `dyn`, `Box::pin`, `'static` rất dễ gây ngợp. Dưới đây là bản giải mã từng mảnh đúng như nó hoạt động trong dự án này.
+
+---
+
+### 1. Giải mã `where F: Fn(Context) -> Fut + Send + Sync + 'static`
+
+Bạn sẽ gặp đoạn này ở hầu hết mọi hàm `_using()` như `label_using`, `options_using`, `after_state_updated`:
+
+```rust
+pub fn label_using<F, Fut>(mut self, label: F) -> Self
+where
+    F: Fn(Context) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = laravel::Result<String>> + Send + 'static,
+```
+
+Hãy đọc từ trái sang phải như sau:
+
+| Ký hiệu | Nghĩa đơn giản | Đối chiếu Filament PHP |
+|---|---|---|
+| **`<F, Fut>`** | 2 biến giữ chỗ kiểu (*Generic*). Vì trong Rust mỗi closure `\|ctx\| ...` bạn viết ra đều có một kiểu ẩn danh riêng, hàm phải nhận bất kỳ kiểu `F` và `Fut` nào miễn đạt chuẩn bên dưới. | Giống việc bạn viết `Closure $label` mà không cần biết chi tiết bên trong closure làm gì. |
+| **`F: Fn(Context) -> Fut`** | `label` phải là một **Closure/hàm** nhận 1 tham số `Context`, gọi được nhiều lần (`Fn`), và trả về một tác vụ `async` kiểu `Fut`. | Giống `fn (Get $get): string` trong Filament PHP, nhưng chạy bất đồng bộ (`async`). |
+| **`Fut: Future<Output = laravel::Result<String>>`** | `Fut` là kết quả của một khối `async { ... }` (chưa chạy ngay cho tới khi `.await`). Khi `.await` xong, nó trả về `Result<String>` (hoặc `String` hoặc lỗi). | Giống kiểu trả về của một hàm `async` hoặc Promise; `Output = ...` chính là kiểu giá trị cuối cùng sau khi chạy xong. |
+| **`+ Send`** | "Có thể **gửi an toàn** từ thread này sang thread khác." Web server Rust chạy đa luồng nên một request có thể tạm dừng ở thread A rồi `.await` xong ở thread B. | Trong Filament PHP không có dòng này vì PHP chạy theo mô hình 1 request / 1 process đơn luồng. |
+| **`+ Sync`** | "Nhiều thread có thể **cùng đọc đồng thời**." Vì `Panel` và `Form` được dùng chung cho hàng nghìn HTTP request chạy song song cùng lúc. | Tương tự trên: PHP không chia sẻ cùng object `Form` giữa các request song song, còn Rust có. |
+| **`+ 'static`** | Closure không được giữ tham chiếu tạm (`&bien_cuc_bo`) sắp hết hạn; mọi biến mà closure ôm theo phải **thuộc sở hữu lâu dài** (thường đi cùng `async move` để chuyển quyền sở hữu vào bên trong). | Giống như đảm bảo closure không tham chiếu tới biến cục bộ sắp bị xóa khi hàm cha chạy xong. |
+
+> **Mẹo đọc lướt cho người mới:** Thấy cả cụm `+ Send + Sync + 'static`, bạn chỉ cần hiểu gọn là: *"Hàm này an toàn để web server đa luồng giữ lâu dài và chạy song song nhiều request."*
+
+---
+
+### 2. Giải mã `type SubmitFn = Arc<dyn Fn(Context, Map<String, Value>) -> CallbackFuture<()> + Send + Sync>;`
+
+Xuất hiện ngay đầu [`form.rs`](./filament/src/forms/form.rs) (và tương tự với `FillFn`, `UsingFn`, `HookFn`, `MethodFn`). Bóc từng lớp vỏ từ ngoài vào trong:
+
+1. **`type SubmitFn = ...;` (Type Alias):** Chỉ là **đặt tên tắt** để khỏi viết lại cả dòng dài dằng dặc mỗi lần khai báo field `submit: Option<SubmitFn>` trong `struct Form`.
+2. **`Arc<...>` (*Atomic Reference Counted*):** Con trỏ đếm tham chiếu đa luồng.
+   - Tại sao phải bọc `Arc`? Vì `Panel` hay `Form` phải `.clone()` được để gắn vào nhiều chỗ/route, nhưng bản thân closure `dyn Fn` **không tự clone được**.
+   - Bọc `Arc` xong, khi gọi `.clone()` trên `Form`, Rust **không copy** hàm đó mà chỉ **tăng bộ đếm người dùng chung lên `+1`** — siêu nhẹ!
+3. **`dyn Fn(...)` (*Dynamic Dispatch*):** Chữ `dyn` báo hiệu *"ở đây cất một closure bất kỳ miễn khớp chữ ký nhận `(Context, Map<String, Value>)`"*. Nhờ `dyn`, 10 form khác nhau với 10 hàm `submit` khác nhau đều cất gọn vào chung kiểu `SubmitFn`.
+4. **`-> CallbackFuture<()>`:** Xem [`forms.rs`](./filament/src/forms.rs):
+   ```rust
+   pub(crate) type CallbackFuture<T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>;
+   ```
+   Nó nghĩa là: trả về một `Future` đã đóng gói sẵn trên Heap, khi `.await` xong cho ra `laravel::Result<()>` (dấu `()` là *unit type*, giống `void` — chỉ báo thành công hay lỗi, không trả dữ liệu).
+5. **`+ Send + Sync`:** Cho phép dùng chung hàm `submit` này an toàn trên mọi luồng của web server.
+
+---
+
+### 3. `Box::pin(async move { ... })` — Vì sao phải gói như vậy?
+
+Bạn thấy cụm `Box::pin(async move { ... })` lặp đi lặp lại trong [`prop.rs`](./filament/src/forms/prop.rs), [`schema.rs`](./filament/src/schema.rs), [`form.rs`](./filament/src/forms/form.rs), [`select.rs`](./filament/src/forms/select.rs). Có **3 lý do rất cụ thể**:
+
+1. **`async move { ... }`:** Tạo một khối bất đồng bộ và **chuyển quyền sở hữu** (`move`) các biến bên ngoài vào bên trong khối đó (để đạt điều kiện `'static` khi trả ra khỏi hàm).
+2. **`Box::new` / `Box::pin` (đẩy lên Heap):**
+   - Trong Rust, mỗi khối `async { ... }` do người dùng viết thực chất là một kiểu ẩn danh có kích thước khác nhau (tùy số biến bên trong).
+   - Muốn cất mọi closure đó vào cùng một kiểu cố định `CallbackFuture<T>`, hoặc gọi **đệ quy** như `Component::render()` (cây `Section` lồng `Section`), bắt buộc phải đưa khối `async` lên vùng nhớ Heap qua `Box` để trên Stack chỉ còn lại một con trỏ kích thước cố định.
+3. **Tại sao phải `Pin`?** Một `Future` đang chạy dở ở điểm `.await` có thể tự giữ tham chiếu trỏ vào chính biến nội bộ của nó. `Pin` (ghim chặt) khóa địa chỉ của `Future` đó trên Heap, cấm dịch chuyển chỗ khác để tránh hỏng tham chiếu.
+
+> **Mẹo nhớ nhanh:** Coi `CallbackFuture<T>` giống một kiểu *Promise chung* đã được cố định kích thước, còn `Box::pin(async move { ... })` là câu thần chú tiêu chuẩn để gói khối `async` trả về đúng kiểu đó.
+
+---
+
+### 4. `Arc<T>` vs `Arc<Mutex<T>>` (`Context` và `FormState`)
+
+Trong Rust mặc định, **một dữ liệu chỉ có 1 chủ sở hữu**, và **đã chia sẻ cho nhiều nơi (chỉ đọc `&self`) thì không được sửa**. `filament-rust` dùng 2 biến thể của `Arc` ngay cạnh nhau:
+
+| Kiểu | Nơi dùng | Tác dụng | Ví dụ trong `filament-rust` |
+|---|---|---|---|
+| **`Arc<T>`** | `Context.request: Arc<Request>` ([`context.rs`](./filament/src/context.rs)) | **Chia sẻ chỉ đọc** giữa nhiều callback mà không copy. | Truyền chung `Request` cho `fill_using`, `options_using`, `label_using` cùng lúc. |
+| **`Arc<Mutex<T>>`** | `FormState(Arc<Mutex<Map<String, Value>>>)` ([`state.rs`](./filament/src/forms/state.rs)) | **Chia sẻ + Cho phép sửa qua `&self`** (*Interior Mutability*). `Mutex` khóa tạm trong tích tắc lúc đọc/ghi để hai luồng không đè lên nhau. | Trong `after_state_updated`, bạn chỉ nhận `&Context` (đọc), nhưng vẫn gọi được `context.state().set("city", Value::Null)` giống `$set('city', null)` trong Filament PHP! |
+
+---
+
+### 5. `Option<T>`, `Result<T, E>`, toán tử `?`, `if let`, và `let ... else`
+
+Rust **không có `null`** và **không có `try / catch` exception** như PHP — mọi thứ đều tường minh qua 2 `enum` chuẩn:
+
+1. **`Option<T>`** (có thể có hoặc rỗng — thay cho `?string`, `null` của Filament PHP):
+   - Chỉ có 2 giá trị: `Some(giá_trị)` hoặc `None`.
+   - Compiler **ép bạn phải kiểm tra** trước khi dùng, nên không bao giờ bị lỗi *Call to a member function on null*.
+2. **`Result<T, E>`** (có thể thành công hoặc lỗi — thay cho `throw Exception`):
+   - Chỉ có 2 giá trị: `Ok(giá_trị)` hoặc `Err(lỗi)`.
+   - **Toán tử `?`** đặt cuối câu lệnh (`future.await?`): *"Nếu `Ok(x)` thì lấy `x` chạy tiếp; nếu `Err(e)` thì lập tức `return Err(e)` thoát hàm luôn!"*
+3. **`if let` & `let ... else`** (cách mở hộp `Option`/`Result` gọn gàng không cần viết `match` dài):
+   ```rust
+   // Mở hộp: chỉ chạy nếu Some(...)
+   if let Some(hook) = field.after_state_updated() { ... }
+
+   // Guard clause (kiểu early-return cực phổ biến trong filament-rust):
+   let Some(field) = fields.iter().find(|field| field.name() == name) else {
+       continue; // Nếu None thì bỏ qua luôn, ngược lại giữ biến `field` dùng tiếp!
+   };
+   ```
+
+---
+
+### 6. `impl Into<String>` & `impl IntoIterator<Item = impl Into<Component>>`
+
+Nhờ 2 cú pháp này mà code viết App/Demo gọn gần bằng Filament PHP dù Rust kiểm kiểu tĩnh rất chặt:
+
+- **`impl Into<String>`:** Cho phép người gọi truyền **cả chuỗi tĩnh `"Settings"` (`&str`) lẫn `String` động (`format!(...)`)** vào `Page::make(...)`, `.label(...)`, mà bên trong hàm chỉ cần gọi `.into()` để đổi về `String`.
+- **`impl IntoIterator<Item = impl Into<Component>>`:** Cho phép `.schema([...])` nhận bất kỳ danh sách nào (`[...]`, `Vec<...>`) và từng phần tử bên trong chỉ cần có `impl From<T> for Component` (`Section`, `Text`, `Form`, `TextInput`, `Select`).
+- **Lưu ý khi dùng:** Mảng Rust không trộn lẫn 2 kiểu khác nhau trong cùng `[...]`. Nếu trong cùng 1 `.schema([...])` bạn đặt cả `TextInput` lẫn `Select`, hãy gắn `.into()` sau mỗi phần tử để đưa cả hai về chung kiểu `Component` (đúng như doc comment ở [`page.rs`](./filament/src/page.rs) ghi: *"Components of different types need `.into()`"*).
+
+---
+
+### 7. 4 kiểu tham số `self` (so với `$this` trong Filament PHP)
+
+Trong khối `impl TenStruct`, tham số đầu tiên quy định cách hàm chạm vào chính struct đó (tương ứng `$this` bên Filament PHP):
+
+| Kiểu `self` | Nghĩa | Dùng khi nào trong `filament-rust`? |
+|---|---|---|
+| **`&self`** | Mượn để **đọc** | Các hàm getter/render/validate: `page.slug()`, `panel.props()`, `form.fields()`. |
+| **`&mut self`** | Mượn để **sửa tại chỗ** | Ít dùng trong builder; dùng khi cập nhật trực tiếp biến đang giữ. |
+| **`mut self -> Self`** | **Nhận quyền sở hữu**, sửa rồi trả lại chính nó | **Toàn bộ chuỗi builder** giống Filament PHP: `TextInput::make("name").label("Name").required().live()`. |
+| *(Không có `self`)* | Hàm gắn với kiểu (static method) | Hàm khởi tạo: `Select::make("city")`, `SelectOption::new("fr", "France")`, `FormState::new(...)`. |
+
+---
+
+### 8. Lifetime `'a` và `'_` (nhãn tuổi thọ của đồ đi mượn)
+
+Bạn sẽ thấy ký hiệu `'a` xuất hiện ở vài chỗ như `Scope<'a>` hay `RenderFuture<'a>` trong [`schema.rs`](./filament/src/schema.rs):
+
+```rust
+pub(crate) struct Scope<'a> {
+    pub(crate) context: &'a Context,
+    pub(crate) url: &'a str,
+    pub(crate) state: Option<&'a FormState>,
+}
+```
+
+- **Bản chất:** `'a` **không làm biến sống lâu hơn**; nó chỉ là cái nhãn để compiler Rust kiểm tra xem **đồ đi mượn (`&`) có bị dùng sau khi bản gốc đã bị xóa hay không**.
+- **`Scope<'a>` nghĩa là:** Struct `Scope` đang mượn tạm `context`, `url` và `state` từ bên ngoài, nên bản thân `Scope` **không được sống lâu hơn** những thứ nó đang mượn.
+- **Dấu `'_` (`scope: &Scope<'_>`):** Khi tên nhãn không quan trọng và compiler tự suy luận được, viết `'_` cho gọn.
+
+---
+
+### 9. 4 mức Visibility (`private` → `pub(super)` → `pub(crate)` → `pub`)
+
+Trong Filament PHP chỉ có `private`, `protected`, `public`. Rust chia ranh giới theo **module và crate** cực rõ để tác giả giữ kín phần ruột thư viện:
+
+| Từ khóa Rust | Ai được phép đọc/gọi? | Ví dụ trong `filament-rust` |
+|---|---|---|
+| *(không ghi gì)* | Chỉ trong **chính file/module đó** (giống `private`). | Các helper nội bộ như `normalize_path` ở [`panel.rs`](./filament/src/panel.rs). |
+| **`pub(super)`** | Mở cho **module cha trực tiếp** (và anh em cùng thư mục nếu đi qua cha). | `FieldBase` và các field của `Select` trong thư mục `forms/` để `form.rs` / `field.rs` đọc được. |
+| **`pub(crate)`** | Mở cho **toàn bộ file bên trong cùng crate `filament-rust`**, nhưng **giấu kín với app người dùng**. | `enum Inner`, `enum Field`, `Page::call()` — tác giả sửa thoải mái không lo breaking change. |
+| **`pub`** | Mở **công khai hoàn toàn** cho app cài crate sử dụng. | `Panel`, `Page`, `Form`, `Select`, `Context`, `Component::new`. |
+
+---
+
+### 10. Chuỗi Iterator (như Laravel Collection) & `bool::then()`
+
+Thay vì viết vòng `for` lồng `if` dài dòng, code Rust trong `filament-rust` xử lý mảng gần giống hệt `collect(...)->filter()->map()` của Laravel / Filament PHP:
+
+```rust
+// Trong select.rs: lọc danh sách người và biến thành Vec<SelectOption>
+PEOPLE
+    .iter()
+    .filter(|(_, name)| name.to_lowercase().contains(&search))
+    .map(|(id, name)| SelectOption::new(*id, *name))
+    .collect()
+```
+
+- **`.iter()`**: bắt đầu duyệt từng phần tử (không làm mất mảng gốc).
+- **`.filter(...)` / `.map(...)` / `.find(...)` / `.any(...)`**: xử lý lười (*lazy* — không tạo mảng trung gian ở từng bước nên rất nhanh).
+- **`.collect()`**: gom kết quả cuối cùng thành `Vec<...>` hoặc `Map<...>` hoặc `BTreeSet<...>`.
+- **Mẹo hay thấy trong validate (`bool::then()`):**
+  ```rust
+  self.required.then(|| format!("The {label} field is required."))
+  ```
+  Nếu `self.required == true` → chạy closure trả về `Some("...")`; nếu `false` → trả luôn `None` (không tốn tạo chuỗi).
+
